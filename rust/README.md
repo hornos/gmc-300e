@@ -36,6 +36,15 @@ cargo run --release -- --csv live 60 > counts.csv
   device node.
 - `live` uses a signal handler for Ctrl-C/SIGTERM and always sends
   `<HEARTBEAT0>>` before exiting, just like the shell trap.
+- The port is silenced (`HEARTBEAT0`) and hard-flushed when opened, and every
+  GETCFG reply is sanity-checked — power byte `00`/`FF`, unit byte `00`–`02`,
+  three finite non-negative dose values on an ascending CPM ladder — before
+  unit or calibration are trusted. A reply torn by a concurrent reader or
+  shifted by a stale heartbeat stream is rejected and re-read instead of
+  freezing the display (this caused the bar to show `-0.000` for hours once).
+- `live` re-reads the display unit and calibration about every 60 seconds
+  (pausing the heartbeat for the config read), so unit changes made on the
+  device propagate without restarting the stream.
 - Calibration floats are read as little-endian IEEE-754 and rounded to the
   same six significant digits as `od -An -f` in the bash script, so the
   displayed values and `CPM/uSv/h` factor match.

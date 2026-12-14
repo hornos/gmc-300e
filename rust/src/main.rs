@@ -60,10 +60,12 @@ extern "C" {
     fn read(fd: RawFd, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: RawFd, buf: *const c_void, count: usize) -> isize;
     fn signal(sig: i32, handler: usize) -> usize;
+    fn tcflush(fd: RawFd, queue: i32) -> i32;
     fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
 }
 
 const TCSANOW: i32 = 0;
+const TCIOFLUSH: i32 = 2;
 const POLLIN: i16 = 0x0001;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
@@ -233,6 +235,14 @@ impl Serial {
 
     fn drain(&mut self, secs: f64) {
         self.read_for((secs * 1000.0) as u64, false);
+    }
+
+    /// Discard everything the counter has already sent but we have not read.
+    /// Without this, a heartbeat stream left running by a killed session (or
+    /// by another reader that shared the port) shifts the GETCFG reply and
+    /// silently corrupts unit and calibration parsing.
+    fn flush_input(&mut self) {
+        unsafe { tcflush(self.fd, TCIOFLUSH) };
     }
 
     fn rx_hex(&mut self, secs: f64) -> String {
@@ -499,9 +509,14 @@ impl Ctx {
             Err(e) => die(format!("cannot open {}: {e}", self.port)),
         };
         let mut serial = Serial::from_file(file, self.baud, self.verbose);
-        // A GETCPM nudge helps a just-plugged-in unit (as in GeigerLog).
+        // Silence a heartbeat stream left behind by a killed 'live' session,
+        // nudge a just-plugged-in unit (as in GeigerLog), then throw away
+        // everything queued so the first real reply is read from a clean slate.
+        serial.tx("<HEARTBEAT0>>");
+        serial.drain(0.2);
         serial.tx("<GETCPM>>");
         serial.drain(0.3);
+        serial.flush_input();
         self.serial = Some(serial);
     }
 
@@ -536,6 +551,76 @@ impl Ctx {
         }
     }
 
+    /// Reject a GETCFG payload that cannot be this counter's configuration.
+    /// A torn read (heartbeat bytes prepended, or a reply split with another
+    /// process reading the same port) still reaches 256 bytes but is shifted,
+    /// which produced a constant "-0.000" bar value for hours. Length alone is
+    /// not validation: check the fields the plugin actually depends on.
+    fn config_sane(bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() < 256 {
+            return Err(format!("{} byte(s), expected 256", bytes.len()));
+        }
+        if bytes[0] != 0x00 && bytes[0] != 0xFF {
+            return Err(format!("power byte is {:02x}, expected 00 or ff", bytes[0]));
+        }
+        if bytes[3] > 2 {
+            return Err(format!("unit byte is {:02x}, expected 00-02", bytes[3]));
+        }
+        let mut prev_cpm = 0.0_f64;
+        for i in 0..3 {
+            let off = 8 + i * 6;
+            let cpm = u16be(&bytes[off..off + 2]) as f64;
+            let usv = f32::from_le_bytes([
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+            ]);
+            if !usv.is_finite() || usv < 0.0 || usv > 1000.0 {
+                return Err(format!(
+                    "calibration point {} dose value {usv} is implausible",
+                    i + 1
+                ));
+            }
+            if cpm > 0.0 {
+                if cpm <= prev_cpm {
+                    return Err(format!(
+                        "calibration point {} CPM {cpm} is not ascending",
+                        i + 1
+                    ));
+                }
+                prev_cpm = cpm;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read and validate the 256-byte configuration. Returns None instead of
+    /// dying so a periodic re-read inside 'live' can never kill the session.
+    fn try_read_config(&mut self, tries: usize) -> Option<Vec<u8>> {
+        for attempt in 1..=tries {
+            self.ser().flush_input();
+            let h = self.ask_expect("<GETCFG>>", 256, 2.0, 1);
+            let bytes = decode_hex(&h);
+            match Self::config_sane(&bytes) {
+                Ok(()) => return Some(bytes[..256].to_vec()),
+                Err(e) => {
+                    warn(format!(
+                        "GETCFG reply rejected (attempt {attempt}/{tries}): {e}"
+                    ));
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+        }
+        None
+    }
+
+    fn read_config(&mut self) -> Vec<u8> {
+        self.try_read_config(3).unwrap_or_else(|| {
+            die("no sane configuration reply from the counter (is another program using the port?)")
+        })
+    }
+
     fn ack_ok(h: &str, what: &str) {
         if h != "aa" && h != "00" {
             die(format!(
@@ -564,7 +649,9 @@ impl Ctx {
                 cfg[off + 4],
                 cfg[off + 5],
             ]));
-            if usv.is_finite() && cpm > 0.0 {
+            // Guard even against callers that skip config_sane: a negative or
+            // non-ascending point would freeze the bar on "-0.000".
+            if usv.is_finite() && usv >= 0.0 && cpm > 0.0 && cpm > points.last().unwrap().0 {
                 points.push((cpm, usv));
             }
         }
@@ -715,12 +802,14 @@ impl Ctx {
     }
 
     fn cmd_config(&mut self) {
+        self.ser().flush_input();
         let h = self.ask_expect("<GETCFG>>", 256, 2.0, 3);
         Self::need_bytes(&h, 256, "GETCFG");
-        let bytes: Vec<u8> = (0..h.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap_or(0))
-            .collect();
+        let bytes = decode_hex(&h);
+        // A raw dump is for forensics: report, never hide, a corrupted reply.
+        if let Err(e) = Self::config_sane(&bytes) {
+            warn(format!("config reply looks corrupted: {e}"));
+        }
         for off in (0..256).step_by(16) {
             let chunk = bytes[off..off + 16]
                 .iter()
@@ -756,12 +845,7 @@ impl Ctx {
 
     fn cmd_status(&mut self) {
         let ver = hex_to_str(&self.ask_expect("<GETVER>>", 14, 0.8, 3)[..28]);
-        let addr = self.ask_expect("<GETCFG>>", 256, 2.0, 3);
-        Self::need_bytes(&addr, 256, "GETCFG");
-        let cfg: Vec<u8> = (0..addr.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&addr[i..i + 2], 16).unwrap_or(0))
-            .collect();
+        let cfg = self.read_config();
         let power = cfg[0];
         self.display_unit = cfg[3];
         let unit = display_unit_name(self.display_unit);
@@ -824,9 +908,8 @@ impl Ctx {
     }
 
     fn cmd_displayunit(&mut self) {
-        let h = self.ask_expect("<GETCFG>>", 256, 2.0, 3);
-        Self::need_bytes(&h, 256, "GETCFG");
-        let u = u8::from_str_radix(&h[6..8], 16).unwrap_or(0);
+        let cfg = self.read_config();
+        let u = cfg[3];
         log(format!(
             "{} (config byte 3 = 0x{u:02x})",
             display_unit_name(u)
@@ -834,11 +917,10 @@ impl Ctx {
     }
 
     fn cmd_displayvalue(&mut self) {
-        let cfg = self.ask_expect("<GETCFG>>", 256, 2.0, 3);
-        Self::need_bytes(&cfg, 256, "GETCFG");
-        self.display_unit = u8::from_str_radix(&cfg[6..8], 16).unwrap_or(0);
+        let cfg = self.read_config();
+        self.display_unit = cfg[3];
         let unitname = display_unit_name(self.display_unit);
-        self.read_calibration(&decode_hex(&cfg));
+        self.read_calibration(&cfg);
         let h = self.ask_expect("<GETCPM>>", 2, 0.8, 3);
         Self::need_bytes(&h, 2, "GETCPM");
         let cpmn = u16::from_str_radix(&h[..4], 16).unwrap_or(0) as u64;
@@ -902,11 +984,10 @@ impl Ctx {
             signal(SIGTERM, on_signal as *const () as usize);
         }
         let ver = hex_to_str(&self.ask_expect("<GETVER>>", 14, 0.8, 3)[..28]);
-        let cfg = self.ask_expect("<GETCFG>>", 256, 2.0, 3);
-        Self::need_bytes(&cfg, 256, "GETCFG");
-        self.display_unit = u8::from_str_radix(&cfg[6..8], 16).unwrap_or(0);
-        let unitname = display_unit_name(self.display_unit);
-        self.read_calibration(&decode_hex(&cfg));
+        let cfg = self.read_config();
+        self.display_unit = cfg[3];
+        let mut unitname = display_unit_name(self.display_unit);
+        self.read_calibration(&cfg);
         note(
             self.verbose,
             format!(
@@ -957,6 +1038,11 @@ impl Ctx {
 
         let mut total: u64 = 0;
         let mut n: u64 = 0;
+        // The unit and calibration are cached by the GETCFG read above.
+        // Refresh them once a minute so a change made on the device LCD
+        // propagates to the bar, and a startup read that still slipped
+        // through validation cannot freeze the value forever.
+        let mut next_cfg = started + 60;
         while !STOP.load(Ordering::SeqCst) {
             let now = now_epoch();
             if secs > 0 && now - started >= secs as i64 {
@@ -969,6 +1055,20 @@ impl Ctx {
                     dev_cpm = Some(v);
                 }
                 next_poll = now + 1;
+                if now >= next_cfg {
+                    next_cfg = now + 60;
+                    // Pause the heartbeat so the 256-byte config reply cannot
+                    // be interleaved with count packets, then resume streaming.
+                    self.ser().tx("<HEARTBEAT0>>");
+                    self.ser().drain(1.2);
+                    if let Some(cfg) = self.try_read_config(2) {
+                        self.display_unit = cfg[3];
+                        unitname = display_unit_name(self.display_unit);
+                        self.read_calibration(&cfg);
+                    }
+                    self.ser().tx("<HEARTBEAT1>>");
+                    self.ser().drain(0.3);
+                }
             }
             let mut bytes = carry;
             bytes.extend_from_slice(&self.ser().read_for(1100, true));
@@ -1457,6 +1557,12 @@ NOTES
     divides by 10 for mR/h, matching the instrument's 328 uSv/h = 32.8 mR/h
     ranges. 'displayvalue' converts the instrument's current CPM exactly the
     same way; use it to compare directly with the LCD.
+  * Every GETCFG reply is sanity-checked (power and unit bytes, positive
+    ascending calibration ladder) and retried; the port is silenced with
+    HEARTBEAT0 and flushed when opened so a stale heartbeat stream or a
+    second reader cannot shift the reply into garbage. 'live' re-reads unit
+    and calibration about every 60 seconds, so changing the unit on the
+    device propagates without restarting the stream.
   * The LCD and 'live' can differ slightly because the instrument's CPM is a
     rolling value that changes every few seconds, while the heartbeat CPM is
     a running average since 'live' started. On this calibration ~15 CPM is one
@@ -1667,5 +1773,82 @@ mod tests {
         assert_eq!(display_unit_name(1), "µSv/h");
         assert_eq!(display_unit_name(2), "mR/h");
         assert_eq!(display_unit_name(7), "unknown(0x07)");
+    }
+
+    fn put_point(b: &mut [u8], off: usize, cpm: u16, usv: f32) {
+        b[off] = (cpm >> 8) as u8;
+        b[off + 1] = (cpm & 0xff) as u8;
+        b[off + 2..off + 6].copy_from_slice(&usv.to_le_bytes());
+    }
+
+    /// A config like this unit's real reply: ON, mR/h, 60/240/1000 CPM points.
+    fn cfg_template() -> Vec<u8> {
+        let mut b = vec![0xFFu8; 256];
+        b[0] = 0x00;
+        b[3] = 0x02;
+        put_point(&mut b, 8, 60, 0.39);
+        put_point(&mut b, 14, 240, 1.56);
+        put_point(&mut b, 20, 1000, 6.5);
+        b
+    }
+
+    #[test]
+    fn config_sane_accepts_real_reply() {
+        assert!(Ctx::config_sane(&cfg_template()).is_ok());
+    }
+
+    #[test]
+    fn config_sane_rejects_heartbeat_shifted_reply() {
+        // The exact startup corruption that froze the bar on "-0.000":
+        // two heartbeat bytes prepended, total length still 256.
+        let mut bad = vec![0x80u8, 0x05];
+        bad.extend_from_slice(&cfg_template()[..254]);
+        assert!(Ctx::config_sane(&bad).is_err());
+    }
+
+    #[test]
+    fn config_sane_rejects_bad_fields() {
+        let mut b = cfg_template();
+        b[0] = 0x42; // impossible power byte
+        assert!(Ctx::config_sane(&b).is_err());
+
+        let mut b = cfg_template();
+        b[3] = 0x07; // unknown unit
+        assert!(Ctx::config_sane(&b).is_err());
+
+        let mut b = cfg_template();
+        put_point(&mut b, 8, 60, -0.39); // negative dose
+        assert!(Ctx::config_sane(&b).is_err());
+
+        let mut b = cfg_template();
+        put_point(&mut b, 14, 30, 1.56); // not ascending
+        assert!(Ctx::config_sane(&b).is_err());
+
+        let mut b = cfg_template();
+        put_point(&mut b, 20, 1000, f32::NAN);
+        assert!(Ctx::config_sane(&b).is_err());
+    }
+
+    #[test]
+    fn read_calibration_ignores_negative_points() {
+        let mut c = test_ctx();
+        let mut b = cfg_template();
+        put_point(&mut b, 8, 60, -0.39);
+        c.read_calibration(&b);
+        assert_eq!(c.cal_points, vec![(0.0, 0.0), (240.0, 1.56), (1000.0, 6.5)]);
+        // A plausible CPM must never format as a negative dose.
+        c.display_unit = 1;
+        assert!(!c.format_display_value(19, 3).starts_with('-'));
+    }
+
+    #[test]
+    fn read_calibration_matches_device_reply() {
+        let mut c = test_ctx();
+        c.cal_points = vec![(0.0, 0.0)];
+        c.read_calibration(&cfg_template());
+        assert_eq!(
+            c.cal_points,
+            vec![(0.0, 0.0), (60.0, 0.39), (240.0, 1.56), (1000.0, 6.5)]
+        );
     }
 }

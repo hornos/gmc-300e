@@ -76,6 +76,11 @@ Other inline settings:
   controller handles it, sends `<HEARTBEAT0>>` and closes the port cleanly.
 - If the controller exits unexpectedly, the service restarts it with a bounded
   backoff. A silent stream dims the bar item as stale.
+- A controller that streams rows but whose value and device CPM never move is
+  restarted after 10 minutes, and the controller is recycled every 6 hours.
+  The Rust `live` command additionally re-reads the display unit and
+  calibration from the device about every 60 seconds and rejects corrupted
+  config replies, so the bar cannot freeze on a garbage startup read.
 - The widget is compact on a vertical bar and reserves space on a horizontal
   bar so the layout does not jitter as the number changes.
 
@@ -83,7 +88,13 @@ Other inline settings:
 
 The service exposes target `io.github.hornos.gmc-300e` with `start`, `stop`,
 `restart` and `status` functions. `status()` returns a JSON string with
-monitoring state, last value/unit/level, sample count and error text.
+monitoring state, last value/unit/level/device CPM, sample count, the age of
+the last row (`ageMs`), how long the value has been unchanged (`unchangedMs`)
+and error text. Diagnose with:
+
+```bash
+qs ipc --pid $(pgrep -f 'quickshell.*omarchy/shell' | tail -1) call io.github.hornos.gmc-300e status
+```
 
 ## Validation and tests
 

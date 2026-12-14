@@ -35,6 +35,11 @@ Item {
   property bool _restarting: false
   property double startedMs: 0
   property int restartDelayMs: 1000
+  // When the shown value last actually moved. A controller can be alive and
+  // emitting rows while its cached unit/calibration is garbage (a polluted
+  // GETCFG read at startup froze this bar on "-0.000" for hours, stale:false,
+  // with samples still counting). Watch for rows that never change.
+  property double lastChangeMs: 0
 
   function setting(name, fallback) {
     var value = settings ? settings[name] : undefined
@@ -61,6 +66,7 @@ Item {
     root.lastError = ""
     root.stale = false
     root.startedMs = Date.now()
+    root.lastChangeMs = Date.now()
     liveProcess.running = true
   }
 
@@ -104,6 +110,8 @@ Item {
       root.restartDelayMs = 1000
 
     root.samples += 1
+    if (reading.displayPrecise !== root.lastValue || reading.deviceCpm !== root.lastDeviceCpm)
+      root.lastChangeMs = Date.now()
     root.lastValue = reading.displayPrecise
     root.lastUnit = reading.displayUnit
     root.lastLevel = reading.level
@@ -162,6 +170,10 @@ Item {
 
   // A silent controller is worse than an obviously stale label: dim the bar
   // item rather than leaving a green number from ten seconds ago on screen.
+  // Also catch the opposite failure: a controller that is talking but whose
+  // displayed value and device CPM have not moved for ten minutes, which
+  // means its startup-cached unit/calibration is unusable. Restarting it
+  // re-reads the config; the Rust 'live' also refreshes it every minute.
   Timer {
     interval: 2000
     repeat: true
@@ -169,7 +181,22 @@ Item {
     onTriggered: {
       var age = root.lastUpdateMs > 0 ? Date.now() - root.lastUpdateMs : 0
       root.stale = !root.monitoring || root.lastUpdateMs === 0 || age > 10000
+      var frozen = root.monitoring && root.lastChangeMs > 0 &&
+        Date.now() - root.lastChangeMs > 600000 && age <= 10000
+      if (frozen) {
+        root.noteError("readings unchanged for 10 minutes, restarting controller")
+        root.restart()
+      }
     }
+  }
+
+  // Belt and braces: recycle the controller every six hours so even a
+  // long-lived process cannot drift away from the device's config.
+  Timer {
+    interval: 21600000
+    repeat: true
+    running: root.wanted
+    onTriggered: root.restart()
   }
 
   IpcHandler {
@@ -184,7 +211,10 @@ Item {
         value: root.lastValue,
         unit: root.lastUnit,
         level: root.lastLevel,
+        deviceCpm: root.lastDeviceCpm,
         samples: root.samples,
+        ageMs: root.lastUpdateMs > 0 ? Date.now() - root.lastUpdateMs : -1,
+        unchangedMs: root.lastChangeMs > 0 ? Date.now() - root.lastChangeMs : -1,
         error: cleanError(root.lastError)
       })
     }
